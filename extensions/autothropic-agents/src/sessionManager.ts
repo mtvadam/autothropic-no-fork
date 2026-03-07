@@ -526,6 +526,7 @@ export class SessionManager {
 		};
 
 		this.sessions.set(id, session);
+		this.refreshAllConnections();
 		this.saveState();
 		this._onChanged.fire();
 
@@ -590,6 +591,7 @@ export class SessionManager {
 		};
 
 		this.sessions.set(id, session);
+		this.refreshAllConnections();
 		this.saveState();
 		this._onChanged.fire();
 		return session;
@@ -648,6 +650,7 @@ export class SessionManager {
 			}
 		}
 
+		this.refreshAllConnections();
 		this.saveState();
 		this._onChanged.fire();
 	}
@@ -1043,6 +1046,7 @@ export class SessionManager {
 					this.edges.delete(edgeId);
 				}
 			}
+			this.refreshAllConnections();
 			this.saveState();
 			this._onChanged.fire();
 		}
