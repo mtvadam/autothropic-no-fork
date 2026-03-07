@@ -173,3 +173,9 @@ for (let dir of dirs) {
 
 cp.execSync('git config pull.rebase merges');
 cp.execSync('git config blame.ignoreRevsFile .git-blame-ignore-revs');
+
+// Patch native modules on Windows (Spectre mitigation, batch file fixes)
+if (process.platform === 'win32') {
+	log('.', 'Applying Windows native module patches...');
+	cp.execSync('node build/npm/patch-node-pty-win.js', { cwd: root, stdio: 'inherit' });
+}

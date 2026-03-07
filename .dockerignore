@@ -1,0 +1,9 @@
+node_modules
+remote/node_modules
+build/node_modules
+out
+out-build
+.build
+.git
+installers
+*.dmg

@@ -27,7 +27,7 @@ function getBuiltinCommands(shell: string): string[] | undefined {
 		const options: ExecOptionsWithStringEncoding = { encoding: 'utf-8', shell };
 		switch (shellType) {
 			case 'bash': {
-				const bashOutput = execSync('compgen -b', options);
+				const bashOutput = execSync('compgen -b', options) as string;
 				const bashResult = bashOutput.split('\n').filter(filter);
 				if (bashResult.length) {
 					cachedBuiltinCommands?.set(shellType, bashResult);
@@ -36,7 +36,7 @@ function getBuiltinCommands(shell: string): string[] | undefined {
 				break;
 			}
 			case 'zsh': {
-				const zshOutput = execSync('printf "%s\\n" ${(k)builtins}', options);
+				const zshOutput = execSync('printf "%s\\n" ${(k)builtins}', options) as string;
 				const zshResult = zshOutput.split('\n').filter(filter);
 				if (zshResult.length) {
 					cachedBuiltinCommands?.set(shellType, zshResult);
@@ -46,7 +46,7 @@ function getBuiltinCommands(shell: string): string[] | undefined {
 			case 'fish': {
 				// TODO: ghost text in the command line prevents
 				// completions from working ATM for fish
-				const fishOutput = execSync('functions -n', options);
+				const fishOutput = execSync('functions -n', options) as string;
 				const fishResult = fishOutput.split(', ').filter(filter);
 				if (fishResult.length) {
 					cachedBuiltinCommands?.set(shellType, fishResult);
