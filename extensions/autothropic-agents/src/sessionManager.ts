@@ -9,13 +9,17 @@ import type {
 } from './types';
 
 /**
- * Escape a string for use as a PowerShell argument.
- * Collapses newlines to spaces and wraps in single quotes
- * (doubling internal single quotes per PowerShell rules).
+ * Escape a string for use as a shell argument.
+ * Works on both PowerShell (Windows) and bash/zsh (macOS/Linux).
  */
 function escapeShellArg(arg: string): string {
 	const oneLine = arg.replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim();
-	return `'${oneLine.replace(/'/g, "''")}'`;
+	if (process.platform === 'win32') {
+		// PowerShell: wrap in single quotes, double internal single quotes
+		return `'${oneLine.replace(/'/g, "''")}'`;
+	}
+	// bash/zsh: wrap in single quotes, replace internal ' with '\''
+	return `'${oneLine.replace(/'/g, "'\\''")}'`;
 }
 
 /**
@@ -395,36 +399,85 @@ export class SessionManager {
 	}
 
 	/**
-	 * Build the full command to send to a terminal.
-	 * Uses Docker when available, falls back to local `claude`.
+	 * Write a launcher script for the agent and return the command to execute it.
+	 * On macOS/Linux this writes a bash script; on Windows a PowerShell command.
+	 * This avoids shell escaping issues with long system prompts.
 	 */
-	agentCommand(systemPrompt?: string, cwd?: string, opts?: { claudeSessionId?: string; resume?: boolean; mcpConfigPath?: string }): string {
-		let sessionArg = '';
-		let promptArg = '';
-		let mcpArg = '';
-
-		if (opts?.mcpConfigPath) {
-			mcpArg = ` --mcp-config "${opts.mcpConfigPath.replace(/\\/g, '/')}"`;
-		}
+	writeAgentLauncher(systemPrompt?: string, _cwd?: string, opts?: { claudeSessionId?: string; resume?: boolean; mcpConfigPath?: string; autoApprove?: boolean }): string {
+		const args: string[] = [];
 
 		if (opts?.resume && opts?.claudeSessionId) {
-			// Resume an existing conversation — system prompt is already in the
-			// conversation history, so do NOT re-append it (avoids duplication).
-			sessionArg = ` --resume ${opts.claudeSessionId}`;
+			args.push('--resume', opts.claudeSessionId);
 		} else {
-			// First launch: attach system prompt and session ID
-			promptArg = systemPrompt
-				? ` --append-system-prompt ${escapeShellArg(systemPrompt)}`
-				: '';
 			if (opts?.claudeSessionId) {
-				sessionArg = ` --session-id ${opts.claudeSessionId}`;
+				args.push('--session-id', opts.claudeSessionId);
 			}
 		}
 
+		if (opts?.mcpConfigPath) {
+			args.push('--mcp-config', opts.mcpConfigPath.replace(/\\/g, '/'));
+		}
+
+		// For resume, don't re-send system prompt (it's already in conversation)
+		const needsPrompt = systemPrompt && !(opts?.resume && opts?.claudeSessionId);
+
+		if (process.platform === 'win32') {
+			// Windows: write a .ps1 script
+			const scriptPath = path.join(this.mcpConfigDir, `launch-${opts?.claudeSessionId || 'agent'}.ps1`);
+			let script = '';
+			if (needsPrompt) {
+				// Write prompt to a temp file and read it in the script
+				const promptFile = path.join(this.mcpConfigDir, `prompt-${opts?.claudeSessionId || 'agent'}.txt`);
+				fs.writeFileSync(promptFile, systemPrompt!, 'utf-8');
+				script = `$prompt = Get-Content -Raw "${promptFile.replace(/\\/g, '\\\\')}"\nclaude --append-system-prompt $prompt ${args.join(' ')}\n`;
+			} else {
+				script = `claude ${args.join(' ')}\n`;
+			}
+			fs.writeFileSync(scriptPath, script, 'utf-8');
+			return `powershell -ExecutionPolicy Bypass -File "${scriptPath}"`;
+		} else {
+			// macOS/Linux: write a bash script
+			const scriptPath = path.join(this.mcpConfigDir, `launch-${opts?.claudeSessionId || 'agent'}.sh`);
+			let script = '#!/bin/bash\n';
+			if (needsPrompt) {
+				const promptFile = path.join(this.mcpConfigDir, `prompt-${opts?.claudeSessionId || 'agent'}.txt`);
+				fs.writeFileSync(promptFile, systemPrompt!, 'utf-8');
+				script += `PROMPT=$(cat "${promptFile}")\n`;
+				script += `claude --append-system-prompt "$PROMPT" ${args.join(' ')}\n`;
+			} else {
+				script += `claude ${args.join(' ')}\n`;
+			}
+			fs.writeFileSync(scriptPath, script, { mode: 0o755, encoding: 'utf-8' });
+			return `bash "${scriptPath}"`;
+		}
+	}
+
+	/**
+	 * Build the full command to send to a terminal.
+	 * Uses Docker when available, falls back to launcher script.
+	 */
+	agentCommand(systemPrompt?: string, cwd?: string, opts?: { claudeSessionId?: string; resume?: boolean; mcpConfigPath?: string; autoApprove?: boolean }): string {
 		if (this.dockerReady) {
+			// Docker mode: build inline command (container environment is controlled)
+			let sessionArg = '';
+			let promptArg = '';
+			let mcpArg = '';
+			if (opts?.mcpConfigPath) {
+				mcpArg = ` --mcp-config "${opts.mcpConfigPath.replace(/\\/g, '/')}"`;
+			}
+			if (opts?.resume && opts?.claudeSessionId) {
+				sessionArg = ` --resume ${opts.claudeSessionId}`;
+			} else {
+				promptArg = systemPrompt
+					? ` --append-system-prompt ${escapeShellArg(systemPrompt)}`
+					: '';
+				if (opts?.claudeSessionId) {
+					sessionArg = ` --session-id ${opts.claudeSessionId}`;
+				}
+			}
 			return `${this._dockerRunPrefix(cwd)} claude${promptArg}${sessionArg}${mcpArg}`;
 		}
-		return `claude${promptArg}${sessionArg}${mcpArg}`;
+		return this.writeAgentLauncher(systemPrompt, cwd, opts);
 	}
 
 	// --- Session CRUD ---
@@ -559,7 +612,7 @@ export class SessionManager {
 		parts.push(
 			'COMMUNICATION PROTOCOL:\n' +
 			'You have an "autothropic" MCP server with these tools:\n' +
-			'  - send_response: ALWAYS call this after completing any task. This is how the orchestration reads your output to forward to downstream agents.\n' +
+			'  - send_response: ALWAYS call this after completing any task. This is how the orchestration reads your output to forward to downstream agents. IMPORTANT: After calling send_response, STOP working and wait for new instructions. Do NOT continue running commands or doing more work — your turn is over.\n' +
 			'  - get_connections: Call this to see your upstream inputs and downstream outputs in the agent topology.\n' +
 			'  - read_message: When you receive a prompt to read a forwarded message, use this tool with the file path.\n\n' +
 			'Messages from other agents are delivered as prompts like: "New message from <AgentName>. Use the read_message tool with file: <path>"\n' +
@@ -570,7 +623,10 @@ export class SessionManager {
 			parts.push(basePrompt);
 		}
 
-		parts.push('Be concise and structured in your responses. Always call send_response when done.');
+		parts.push(
+			'Be concise and structured in your responses. Always call send_response when done.\n' +
+			'When delegating to multiple downstream agents, format your response as a numbered list — each item will be automatically assigned to a different agent.'
+		);
 
 		return parts.join('\n\n');
 	}
@@ -711,7 +767,7 @@ export class SessionManager {
 			session.autoApprove = enabled;
 			// If turning ON and there's a pending prompt, approve it immediately
 			if (enabled && session.status === 'input_needed') {
-				session.terminal.sendText('', true);
+				// Let the output detector handle it — it knows what keystroke to send
 				this.setSessionStatus(id, 'running');
 			}
 			this.saveState();
@@ -815,6 +871,7 @@ export class SessionManager {
 			claudeSessionId: session.claudeSessionId,
 			resume: !freshStart && !!session.claudeSessionId,
 			mcpConfigPath,
+			autoApprove: session.autoApprove,
 		}));
 
 		session.terminal = newTerminal;
@@ -950,7 +1007,7 @@ export class SessionManager {
 		if (this.activityLog.length > 200) {
 			this.activityLog = this.activityLog.slice(-200);
 		}
-		this.context.globalState.update('activityLog', this.activityLog);
+		this.context.workspaceState.update('activityLog', this.activityLog);
 	}
 
 	getActivityLog(): ActivityLogEntry[] {
@@ -959,7 +1016,7 @@ export class SessionManager {
 
 	clearActivityLog(): void {
 		this.activityLog = [];
-		this.context.globalState.update('activityLog', []);
+		this.context.workspaceState.update('activityLog', []);
 	}
 
 	// --- Messages ---
@@ -998,7 +1055,7 @@ export class SessionManager {
 			sessions: this.getSerializableSessions(),
 			edges: this.getEdges(),
 		};
-		this.context.globalState.update('agentSessions', serialized);
+		this.context.workspaceState.update('agentSessions', serialized);
 		// Refresh split group cache in the background for the next save
 		this.refreshSplitGroups().catch(() => {});
 	}
@@ -1010,9 +1067,9 @@ export class SessionManager {
 	}
 
 	private loadState(): void {
-		this.activityLog = this.context.globalState.get<ActivityLogEntry[]>('activityLog') ?? [];
+		this.activityLog = this.context.workspaceState.get<ActivityLogEntry[]>('activityLog') ?? [];
 
-		const saved = this.context.globalState.get<{
+		const saved = this.context.workspaceState.get<{
 			sessions?: SerializableSession[];
 			edges?: SessionEdge[];
 		}>('agentSessions');
@@ -1090,6 +1147,7 @@ export class SessionManager {
 				claudeSessionId: claudeId,
 				resume: canResume,
 				mcpConfigPath,
+				autoApprove: match.autoApprove,
 			});
 			this._debugLog.push(`[RESTORE] ${match.name}: claudeId=${claudeId.slice(0, 8)} resume=${canResume} hadSavedId=${!!match.claudeSessionId}`);
 			this._debugLog.push(`[RESTORE] ${match.name}: cmd=${cmd.slice(0, 120)}...`);

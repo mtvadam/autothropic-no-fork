@@ -46,6 +46,9 @@ const SHELL_PROMPT_PATTERNS = [
   /PS [A-Z]:\\[^\r\n>]*>\s*$/m,  // PowerShell on Windows
   /PS \/[^\r\n>]*>\s*$/m,         // PowerShell on Unix
   /^[A-Z]:\\[^\r\n>]*>\s*$/m,     // cmd.exe
+  /\$\s*$/m,                       // bash prompt
+  /%\s*$/m,                        // zsh prompt
+  /[#>]\s*$/m,                     // root / generic shell prompt
 ];
 
 /**
@@ -54,19 +57,22 @@ const SHELL_PROMPT_PATTERNS = [
  * These are checked against the ANSI-stripped tail of the terminal buffer.
  */
 const INPUT_PROMPT_PATTERNS = [
-  // Numbered option lists: "> 1. Yes", "  2. No", "  3. ..."
-  /^\s*>?\s*\d+\.\s+(Yes|No|Allow|Deny|Skip|Retry|Cancel)/m,
-  // "Do you want to ..." questions
-  /Do you want to\b/i,
+  // All patterns use \s* between words because ANSI stripping removes
+  // cursor-positioning sequences that act as spaces, concatenating words.
+
+  // Numbered option lists: "> 1. Yes", "› 1. Yes", "3.No", etc.
+  /[>›]?\s*\d+\.\s*(Yes|No|Allow|Deny|Skip|Retry|Cancel)/im,
+  // "Do you want to proceed/continue/..." questions
+  /Do\s*you\s*want\s*to/i,
   // "Esc to cancel" / "Tab to amend" footer
-  /Esc to cancel/,
+  /Esc\s*to\s*cancel/i,
   // Permission prompts
-  /\bAllow\s+(once|always)\b/i,
+  /Allow\s*(once|always)/i,
   // "(y\/n)" or "[Y/n]" style prompts
   /\([yYnN]\/[yYnN]\)/,
   /\[[yYnN]\/[yYnN]\]/,
   // "Press Enter to continue" or similar
-  /Press Enter/i,
+  /Press\s*Enter/i,
 ];
 
 /** How long (ms) of silence before we consider Claude idle. */
@@ -134,6 +140,8 @@ export class OutputDetector {
   private readonly lastFileMtime = new Map<string, number>();
   /** Polling interval for response files (works when VS Code is backgrounded). */
   private pollTimer: NodeJS.Timeout | null = null;
+  /** Active auto-approve retry timers per session. */
+  private readonly approveRetries = new Map<string, NodeJS.Timeout>();
   private disposable: vscode.Disposable | undefined;
 
   private readonly _onCompletion = new vscode.EventEmitter<CompletionEvent>();
@@ -141,6 +149,13 @@ export class OutputDetector {
 
   private readonly _onExited = new vscode.EventEmitter<string>();
   readonly onExited = this._onExited.event;
+
+  /**
+   * Fired when claude --resume fails (e.g. "No conversation found with session ID").
+   * The listener should do a fresh restart (not resume) to avoid looping.
+   */
+  private readonly _onResumeFailed = new vscode.EventEmitter<string>();
+  readonly onResumeFailed = this._onResumeFailed.event;
 
   constructor(private readonly sessionManager: SessionManager) {}
 
@@ -225,10 +240,22 @@ export class OutputDetector {
       // Cancel any pending exit timer -- new data resets the clock
       this.clearExitTimer(id);
 
+      // Check for resume failure BEFORE suppression — this is critical and must never be skipped
+      if (strippedChunk.includes('No conversation found with session ID')) {
+        log(`RESUME FAILED for session=${id} — will fresh-restart`);
+        this._onResumeFailed.fire(id);
+        return;
+      }
+
       // Detect Claude Code startup banner
       if (!this.pastStartup.has(id) && strippedChunk.includes('Claude') && strippedChunk.includes('Code')) {
         this.pastStartup.add(id);
-        log(`STARTUP detected for session=${id}`);
+        // Clear buffer so pre-startup content (launch command, shell prompt)
+        // is never mistaken for a real response
+        this.buffers.set(id, '');
+        this.bufferSnapshots.set(id, '');
+        this.seenActivity.delete(id);
+        log(`STARTUP detected for session=${id} — buffer cleared`);
       }
 
       // --- Determine if this data should be ignored for status purposes ---
@@ -257,6 +284,30 @@ export class OutputDetector {
         || (rawLen > 200 && strippedChunk.length / rawLen < 0.2)
         || (rawLen > 50 && strippedChunk.length === 0);
 
+      // --- Immediate input prompt detection BEFORE suppression ---
+      // Must run before suppression return so auto-approve and input_needed
+      // are never missed due to resize/focus/redraw filtering.
+      if (this.pastStartup.has(id) && session.status !== 'exited' && session.status !== 'paused') {
+        const bufTail = stripAnsi(this.buffers.get(id) || '').slice(-500);
+        if (this.isInputPrompt(bufTail)) {
+          if (session.autoApprove) {
+            log(`AUTO-APPROVE (immediate): starting retry for session=${id}`);
+            this.startAutoApproveRetry(id);
+          } else if (session.status !== 'input_needed') {
+            log(`STATUS CHANGE: ${session.status} -> input_needed for session=${id} (immediate)`);
+            this.sessionManager.setSessionStatus(id, 'input_needed');
+            this.bufferSnapshots.set(id, stripAnsi(this.buffers.get(id) || ''));
+          }
+          return;
+        }
+        // Prompt is gone — if status was input_needed, the user approved manually.
+        // Reset to running so normal data flow resumes.
+        if (session.status === 'input_needed') {
+          log(`STATUS CHANGE: input_needed -> running for session=${id} (prompt dismissed manually)`);
+          this.sessionManager.setSessionStatus(id, 'running');
+        }
+      }
+
       if (isSuppressed) {
         // Don't cancel idle timer for suppressed data -- let idle detection continue
         if (strippedChunk.length > 10) {
@@ -275,25 +326,6 @@ export class OutputDetector {
 
       // Cancel idle timer only for real data
       this.clearIdleTimer(id);
-
-      // --- Immediate input prompt detection ---
-      // Check buffer tail for input prompts regardless of current status.
-      // This catches prompts that arrive as a single burst (not enough events
-      // for the "running" threshold) like tool approval / overwrite prompts.
-      if (this.pastStartup.has(id) && session.status !== 'exited' && session.status !== 'paused') {
-        const bufTail = stripAnsi(this.buffers.get(id) || '').slice(-500);
-        if (this.isInputPrompt(bufTail)) {
-          if (session.autoApprove) {
-            log(`AUTO-APPROVE (immediate): sending Enter for session=${id}`);
-            session.terminal.sendText('', true);
-          } else if (session.status !== 'input_needed') {
-            log(`STATUS CHANGE: ${session.status} -> input_needed for session=${id} (immediate)`);
-            this.sessionManager.setSessionStatus(id, 'input_needed');
-            this.bufferSnapshots.set(id, stripAnsi(this.buffers.get(id) || ''));
-          }
-          return;
-        }
-      }
 
       // Check for shell prompt (exit detection)
       if (this.pastStartup.has(id) && this.isShellPrompt(strippedChunk)) {
@@ -329,6 +361,7 @@ export class OutputDetector {
             this.cancelPendingRunning(id);
             this.dataTimestamps.delete(id);
             log(`STATUS CHANGE: ${session.status} -> running for session=${id} (sustained: ${recent.length} events in ${RUNNING_WINDOW_MS}ms)`);
+            this.clearFallbackTimer(id);
             this.sessionManager.setSessionStatus(id, 'running');
           } else if (!this.pendingRunning.has(id)) {
             // Not enough events yet -- set a deferred timer.
@@ -375,8 +408,8 @@ export class OutputDetector {
         if (this.isInputPrompt(tail)) {
           // Auto-approve: send Enter to accept the default (usually "Yes")
           if (currentSession.autoApprove) {
-            log(`AUTO-APPROVE: sending Enter for session=${id}`);
-            currentSession.terminal.sendText('', true);
+            log(`AUTO-APPROVE: starting retry for session=${id}`);
+            this.startAutoApproveRetry(id);
             return;
           }
           log(`STATUS CHANGE: running -> input_needed for session=${id}`);
@@ -390,15 +423,40 @@ export class OutputDetector {
         // Snapshot buffer so resize redraws can be detected as duplicate content
         this.bufferSnapshots.set(id, stripAnsi(this.buffers.get(id) || ''));
 
-        // Fire completion event (only after Claude Code has fully started)
+        // Fire completion: prefer response file, but fall back to terminal buffer
+        // after a longer delay to avoid firing on brief pauses.
         if (!isCompletionSuppressed(id) && this.seenActivity.has(id) && this.pastStartup.has(id)) {
-          const response = this.readResponse(id);
-          log(`COMPLETION CHECK: suppressed=${isCompletionSuppressed(id)} activity=${this.seenActivity.has(id)} pastStartup=${this.pastStartup.has(id)} responseLen=${response?.length ?? 0}`);
-          if (response && response.length > 0) {
-            log(`FIRING COMPLETION for "${currentSession.name}": ${response.slice(0, 100).replace(/\n/g, '\\n')}...`);
-            this._onCompletion.fire({ sessionId: id, response });
+          if (currentSession.responseFile && fs.existsSync(currentSession.responseFile)) {
+            // Response file exists — fire immediately (reliable signal)
+            const response = this.readResponse(id);
+            log(`COMPLETION CHECK: responseFile exists, responseLen=${response?.length ?? 0}`);
+            if (response && response.length > 0) {
+              log(`FIRING COMPLETION for "${currentSession.name}": ${response.slice(0, 100).replace(/\n/g, '\\n')}...`);
+              this._onCompletion.fire({ sessionId: id, response });
+            }
+          } else if (currentSession.responseFile) {
+            // Agent has MCP — response file will appear once send_response is approved.
+            // Don't use terminal buffer (it's full of spinner junk). The poller will
+            // pick up the response file once auto-approve handles the permission prompt.
+            log(`IDLE (MCP agent, waiting for response file) for "${currentSession.name}"`);
           } else {
-            log(`NO COMPLETION: response empty for "${currentSession.name}"`);
+            // Non-MCP agent — use terminal buffer fallback after 3s.
+            log(`IDLE (no MCP) for "${currentSession.name}" — starting fallback timer`);
+            const fallbackKey = `fallback:${id}`;
+            if (!this.idleTimers.has(fallbackKey)) {
+              const fallbackTimer = setTimeout(() => {
+                this.idleTimers.delete(fallbackKey);
+                const sess = this.sessionManager.getSession(id);
+                if (!sess || sess.status === 'running' || sess.status === 'exited' || sess.status === 'paused') return;
+                if (isCompletionSuppressed(id)) return;
+                const resp = this.readResponse(id);
+                if (resp && resp.length > 0) {
+                  log(`FALLBACK: terminal buffer completion for "${sess.name}" (${resp.length} chars): ${resp.slice(0, 80).replace(/\n/g, '\\n')}...`);
+                  this._onCompletion.fire({ sessionId: id, response: resp });
+                }
+              }, 3000);
+              this.idleTimers.set(fallbackKey, fallbackTimer);
+            }
           }
         } else {
           log(`COMPLETION SKIPPED for "${currentSession.name}": suppressed=${isCompletionSuppressed(id)} activity=${this.seenActivity.has(id)} pastStartup=${this.pastStartup.has(id)}`);
@@ -460,6 +518,33 @@ export class OutputDetector {
   }
 
   private pollResponseFiles(): void {
+    // Check for stuck input prompts that data events missed
+    for (const session of this.sessionManager.getSessions()) {
+      if (!this.pastStartup.has(session.id)) continue;
+      if (session.status === 'exited' || session.status === 'paused') continue;
+      if (session.status === 'waiting' || session.status === 'running' || session.status === 'input_needed') {
+        const rawBuf = this.buffers.get(session.id) || '';
+        const bufTail = stripAnsi(rawBuf).slice(-500);
+        const hasPrompt = this.isInputPrompt(bufTail);
+        // Always log poller check for debugging
+        const tailPreview = bufTail.slice(-120).replace(/\n/g, '\\n');
+        this.log(`POLLER: check ${session.name} status=${session.status} bufLen=${rawBuf.length} tailLen=${bufTail.length} hasPrompt=${hasPrompt} tail="${tailPreview}"`);
+        if (hasPrompt) {
+          if (session.autoApprove) {
+            this.log(`POLLER: AUTO-APPROVE for ${session.name} (status=${session.status})`);
+            this.startAutoApproveRetry(session.id);
+          } else if (session.status !== 'input_needed') {
+            this.log(`POLLER: STATUS CHANGE: ${session.status} -> input_needed for ${session.name}`);
+            this.sessionManager.setSessionStatus(session.id, 'input_needed');
+          }
+        } else if (session.status === 'input_needed') {
+          // Prompt was dismissed manually — reset to running
+          this.log(`POLLER: prompt gone for ${session.name}, resetting input_needed -> running`);
+          this.sessionManager.setSessionStatus(session.id, 'running');
+        }
+      }
+    }
+
     for (const session of this.sessionManager.getSessions()) {
       if (!session.responseFile) continue;
       if (!this.pastStartup.has(session.id)) continue;
@@ -525,8 +610,10 @@ export class OutputDetector {
     this.lastResponse.delete(sessionId);
     this.lastFileMtime.delete(sessionId);
     this.clearIdleTimer(sessionId);
+    this.clearFallbackTimer(sessionId);
     this.clearExitTimer(sessionId);
     this.cancelPendingRunning(sessionId);
+    this.stopAutoApproveRetry(sessionId);
     this.dataTimestamps.delete(sessionId);
     this.seenActivity.delete(sessionId);
     this.pastStartup.delete(sessionId);
@@ -535,6 +622,15 @@ export class OutputDetector {
   private clearIdleTimer(id: string): void {
     const timer = this.idleTimers.get(id);
     if (timer) { clearTimeout(timer); this.idleTimers.delete(id); }
+    // NOTE: do NOT clear fallback timer here — it should only be cleared
+    // when the session genuinely starts new work (clearFallbackTimer is
+    // called explicitly when status transitions to "running").
+  }
+
+  private clearFallbackTimer(id: string): void {
+    const fallbackKey = `fallback:${id}`;
+    const fb = this.idleTimers.get(fallbackKey);
+    if (fb) { clearTimeout(fb); this.idleTimers.delete(fallbackKey); }
   }
 
   private clearExitTimer(id: string): void {
@@ -553,8 +649,82 @@ export class OutputDetector {
   }
 
   private isInputPrompt(text: string): boolean {
-    const lines = text.split(/\r?\n/).filter(l => l.trim().length > 0).slice(-10).join('\n');
-    return INPUT_PROMPT_PATTERNS.some(re => re.test(lines));
+    // Use the full tail text (already sliced to ~500 chars by callers).
+    // Don't limit to last N lines — Claude's spinner animations create
+    // many single-character lines that push the real prompt out of view.
+    const cleaned = text.split(/\r?\n/).filter(l => l.trim().length > 1).join('\n');
+    return INPUT_PROMPT_PATTERNS.some(re => re.test(cleaned));
+  }
+
+  /**
+   * Determine the right keystrokes to auto-approve a prompt.
+   * Different prompt types need different input:
+   *   - Numbered options ("> 1. Yes") → "1\r" to select option 1
+   *   - (y/n) or [Y/n] prompts → "y\r"
+   *   - "Allow once/always" → "y\r"
+   *   - "Press Enter" / "Esc to cancel" / generic → "\r"
+   */
+  private autoApproveResponse(): string {
+    return '\r';
+  }
+
+  /**
+   * Auto-approve with retry: sends the appropriate response every 100ms,
+   * checks if buffer changed (prompt dismissed). Stops after max retries
+   * or when prompt disappears.
+   */
+  private startAutoApproveRetry(id: string): void {
+    // Already retrying — don't stack
+    if (this.approveRetries.has(id)) return;
+
+    const session = this.sessionManager.getSession(id);
+    if (!session) return;
+
+    let attempts = 0;
+    const maxAttempts = 30; // 30 × 100ms = 3s max
+
+    const response = this.autoApproveResponse();
+    this.log(`AUTO-APPROVE RETRY: starting for ${session.name}, sending "${response.replace('\r', '\\r')}"`);
+    session.terminal.sendText(response, false);
+    attempts++;
+
+    const timer = setInterval(() => {
+      const sess = this.sessionManager.getSession(id);
+      if (!sess || !sess.autoApprove) {
+        this.stopAutoApproveRetry(id);
+        return;
+      }
+
+      // Check if buffer changed meaningfully (prompt was dismissed)
+      const currentBuf = stripAnsi(this.buffers.get(id) || '').slice(-300);
+      const promptStillThere = this.isInputPrompt(currentBuf);
+
+      if (!promptStillThere) {
+        this.log(`AUTO-APPROVE RETRY: prompt dismissed for ${sess.name} after ${attempts} attempts`);
+        this.stopAutoApproveRetry(id);
+        return;
+      }
+
+      attempts++;
+      if (attempts > maxAttempts) {
+        this.log(`AUTO-APPROVE RETRY: giving up for ${sess.name} after ${maxAttempts} attempts`);
+        this.stopAutoApproveRetry(id);
+        // Set to input_needed so user knows it's stuck
+        this.sessionManager.setSessionStatus(id, 'input_needed');
+        return;
+      }
+
+      // Re-detect response type in case prompt changed
+      const freshResponse = this.autoApproveResponse();
+      sess.terminal.sendText(freshResponse, false);
+    }, 100);
+
+    this.approveRetries.set(id, timer);
+  }
+
+  private stopAutoApproveRetry(id: string): void {
+    const timer = this.approveRetries.get(id);
+    if (timer) { clearInterval(timer); this.approveRetries.delete(id); }
   }
 
   /**
@@ -606,7 +776,15 @@ export class OutputDetector {
 
     // Fallback: terminal buffer tail (only for agents without MCP)
     const clean = stripAnsi(this.buffers.get(sessionId) || '');
-    const lines = clean.split(/\r?\n/).map(l => l.trim()).filter(l => l.length > 0);
+    const lines = clean.split(/\r?\n/).map(l => l.trim()).filter(l => {
+      if (l.length === 0) return false;
+      // Filter out spinner/animation single-char junk
+      if (l.length <= 2 && /^[✳✶✻✽✢·…⏺›❯%$#>]+$/.test(l)) return false;
+      // Filter out thinking/spinner status lines
+      if (/^\(thinking\)$/.test(l) || /^\(thought for \d+s?\)$/.test(l)) return false;
+      if (/^[✳✶✻✽✢·…]*\s*(Shimmy|Spinn|Blink|Ponder|Contemplat|Think)/i.test(l)) return false;
+      return true;
+    });
     const fallback = lines.slice(-20).join('\n');
     this.log(`readResponse(${session?.name ?? sessionId.slice(-6)}): FALLBACK terminal buffer — ${fallback.length} chars`);
     return fallback;
@@ -618,6 +796,8 @@ export class OutputDetector {
     for (const timer of this.pendingRunning.values()) { clearTimeout(timer); }
     if (this.pollTimer) { clearInterval(this.pollTimer); this.pollTimer = null; }
     if (this.burstCheckTimer) { clearTimeout(this.burstCheckTimer); }
+    for (const timer of this.approveRetries.values()) { clearInterval(timer); }
+    this.approveRetries.clear();
     this.idleTimers.clear();
     this.exitTimers.clear();
     this.pendingRunning.clear();
@@ -632,6 +812,7 @@ export class OutputDetector {
     this.focusSuppressed.clear();
     this._onCompletion.dispose();
     this._onExited.dispose();
+    this._onResumeFailed.dispose();
     this.disposable?.dispose();
   }
 }

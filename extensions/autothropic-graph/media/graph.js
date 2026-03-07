@@ -464,7 +464,8 @@
         line.setAttribute('y1', String(y1));
         line.setAttribute('x2', String(connectMouseX));
         line.setAttribute('y2', String(connectMouseY));
-        line.setAttribute('stroke', 'rgba(255,255,255,0.2)');
+        const isDark = document.body.classList.contains('vscode-dark') || document.body.classList.contains('vscode-high-contrast');
+        line.setAttribute('stroke', isDark ? 'rgba(255,255,255,0.4)' : 'rgba(0,0,0,0.4)');
         line.setAttribute('stroke-width', String(1.5 / zoom));
         line.setAttribute('stroke-linecap', 'round');
         g.appendChild(line);
@@ -963,6 +964,8 @@
   }
 
   function clampMenuToViewport(menu, x, y) {
+    menu.style.maxHeight = '';
+    menu.style.overflowY = '';
     // Position first so we can measure
     menu.style.left = x + 'px';
     menu.style.top = y + 'px';
@@ -970,7 +973,18 @@
     const vw = window.innerWidth;
     const vh = window.innerHeight;
     if (rect.right > vw) x -= rect.right - vw + 4;
-    if (rect.bottom > vh) y -= rect.bottom - vh + 4;
+    // If menu overflows bottom, flip above the click point
+    if (rect.bottom > vh) {
+      const above = y - rect.height;
+      if (above >= 4) {
+        y = above;
+      } else {
+        // Not enough room above either — constrain height and scroll
+        y = 4;
+        menu.style.maxHeight = (vh - 8) + 'px';
+        menu.style.overflowY = 'auto';
+      }
+    }
     if (x < 0) x = 4;
     if (y < 0) y = 4;
     menu.style.left = x + 'px';

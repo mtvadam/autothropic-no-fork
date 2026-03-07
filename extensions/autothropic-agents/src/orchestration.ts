@@ -213,6 +213,14 @@ export class OrchestrationEngine {
 	readonly debugChannel: vscode.OutputChannel;
 	/** Startup grace period — ignore completions until agents have stabilized after restore. */
 	private startupUntil = Date.now() + 10_000;
+	/**
+	 * Fan-in barrier: when a target has multiple upstream edges, buffer messages
+	 * until all sources have delivered, then send them all combined.
+	 * Key: targetSessionId, Value: Map<sourceSessionId, { sourceName, extracted }>
+	 */
+	private fanInBuffer = new Map<string, Map<string, { sourceName: string; extracted: string; timestamp: number }>>();
+	/** Timeout to flush fan-in buffer if not all sources deliver within 60s */
+	private fanInTimers = new Map<string, NodeJS.Timeout>();
 
 	constructor(
 		private readonly sessionManager: SessionManager,
@@ -305,13 +313,15 @@ export class OrchestrationEngine {
 		const queuedTo: string[] = [];
 		const pendingHITL: string[] = [];
 
-		// --- Split mode: divide tasks among downstream agents ---
-		const isSplitMode = session.fanoutMode === 'split' && downstream.length >= 2;
+		// --- Auto-split: when there are multiple downstream agents, try to divide tasks ---
+		// Splits automatically if the response has a splittable structure (numbered/bullet list).
+		// Explicit broadcast mode overrides this.
+		const isSplitMode = session.fanoutMode !== 'broadcast' && downstream.length >= 2;
 		let splitTasks: string[] | null = null;
 		if (isSplitMode) {
 			splitTasks = splitIntoTasks(rawResponse);
 			if (splitTasks) {
-				this.log(`  SPLIT MODE: found ${splitTasks.length} tasks for ${downstream.length} agents`);
+				this.log(`  AUTO-SPLIT: found ${splitTasks.length} tasks for ${downstream.length} agents`);
 			} else {
 				this.log(`  SPLIT MODE: no splittable structure found, falling back to broadcast`);
 			}
@@ -392,6 +402,37 @@ export class OrchestrationEngine {
 				continue;
 			}
 
+			// --- Fan-in barrier: if target has multiple upstream edges, wait for all ---
+			const upstreamEdges = this.sessionManager.getEdges().filter(e => e.to === edge.to);
+			if (upstreamEdges.length > 1) {
+				if (!this.fanInBuffer.has(edge.to)) {
+					this.fanInBuffer.set(edge.to, new Map());
+				}
+				const buffer = this.fanInBuffer.get(edge.to)!;
+				buffer.set(sessionId, { sourceName, extracted, timestamp: now });
+				this.log(`  -> FAN-IN BUFFERED for ${targetName}: ${buffer.size}/${upstreamEdges.length} sources`);
+
+				// Start a timeout to flush even if not all sources deliver
+				if (!this.fanInTimers.has(edge.to)) {
+					const timer = setTimeout(() => {
+						this.fanInTimers.delete(edge.to);
+						this.flushFanIn(edge.to, 'timeout');
+					}, 60_000);
+					this.fanInTimers.set(edge.to, timer);
+				}
+
+				if (buffer.size >= upstreamEdges.length) {
+					// All sources delivered — flush now
+					this.flushFanIn(edge.to, 'complete');
+					forwardedTo.push(targetName);
+				} else {
+					queuedTo.push(`${targetName} (${buffer.size}/${upstreamEdges.length})`);
+				}
+
+				vscode.commands.executeCommand('_autothropic.graph.edgePulse', edge.from, edge.to).then(undefined, () => {});
+				continue;
+			}
+
 			this.log(`  -> SENDING to ${targetName}: "${message.slice(0, 100)}..."`);
 			sendToSession(this.sessionManager, edge.to, message, {
 				fromName: sourceName,
@@ -421,6 +462,52 @@ export class OrchestrationEngine {
 		}
 		if (pendingHITL.length > 0) {
 			vscode.window.showWarningMessage(`${sourceName} \u2192 ${pendingHITL.join(', ')} (awaiting approval)`);
+		}
+	}
+
+	/**
+	 * Flush the fan-in buffer for a target: combine all buffered messages and send.
+	 */
+	private flushFanIn(targetId: string, reason: 'complete' | 'timeout'): void {
+		const buffer = this.fanInBuffer.get(targetId);
+		if (!buffer || buffer.size === 0) return;
+
+		const targetSession = this.sessionManager.getSession(targetId);
+		const targetName = targetSession?.name ?? targetId.slice(-6);
+		const upstreamCount = this.sessionManager.getEdges().filter(e => e.to === targetId).length;
+
+		this.log(`FAN-IN FLUSH for ${targetName}: reason=${reason} sources=${buffer.size}/${upstreamCount}`);
+
+		// Combine all buffered messages
+		const parts: string[] = [];
+		for (const [sourceId, entry] of buffer) {
+			parts.push(`[From ${entry.sourceName}]: ${entry.extracted}`);
+			this.sessionManager.addMessage({
+				id: `${Date.now()}-${sourceId}-${targetId}`,
+				fromSessionId: sourceId,
+				toSessionId: targetId,
+				content: entry.extracted,
+				timestamp: entry.timestamp,
+			});
+		}
+		const combined = parts.join('\n\n---\n\n');
+
+		this.log(`  combined message (${combined.length} chars) from ${buffer.size} sources`);
+		sendToSession(this.sessionManager, targetId, combined, {
+			fromName: `${buffer.size} agents`,
+		});
+		this.globalForwards.push(Date.now());
+		this.sessionManager.setSessionStatus(targetId, 'running');
+
+		// Clean up
+		this.fanInBuffer.delete(targetId);
+		const timer = this.fanInTimers.get(targetId);
+		if (timer) { clearTimeout(timer); this.fanInTimers.delete(targetId); }
+
+		if (reason === 'complete') {
+			vscode.window.showInformationMessage(`${buffer.size} agents \u2192 ${targetName}`);
+		} else {
+			vscode.window.showWarningMessage(`${targetName}: ${buffer.size}/${upstreamCount} sources delivered (timeout)`);
 		}
 	}
 
@@ -477,6 +564,7 @@ export class OrchestrationEngine {
 
 	dispose(): void {
 		for (const d of this.disposables) { d.dispose(); }
+		for (const timer of this.fanInTimers.values()) { clearTimeout(timer); }
 		this.debugChannel.dispose();
 	}
 }

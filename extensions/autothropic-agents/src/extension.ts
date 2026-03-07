@@ -44,6 +44,17 @@ export function activate(context: vscode.ExtensionContext) {
 	// Poll response files for changes (works even when VS Code is backgrounded)
 	outputDetector.startResponsePoller();
 
+	// Handle resume failures — fresh restart with new session ID
+	context.subscriptions.push(
+		outputDetector.onResumeFailed((sessionId) => {
+			const session = sessionManager.getSession(sessionId);
+			if (!session) { return; }
+			outputDetector.clearBuffer(sessionId);
+			// freshStart=true generates a new claudeSessionId so it won't try to resume again
+			sessionManager.restartSession(sessionId, true, true);
+		})
+	);
+
 	// Auto-restart when Claude Code exits (with backoff to prevent spam)
 	context.subscriptions.push(
 		outputDetector.onExited(async (sessionId) => {
@@ -103,7 +114,7 @@ export function activate(context: vscode.ExtensionContext) {
 				vscode.window.showWarningMessage(`Maximum ${maxConcurrent} concurrent agents reached`);
 				return;
 			}
-			const session = sessionManager.createSession();
+			const session = sessionManager.createSession(undefined, undefined, { showTerminal: false });
 			return session.id;
 		})
 	);
