@@ -1,0 +1,22 @@
+{
+  "upstream": [],
+  "downstream": [],
+  "teamMembers": [
+    {
+      "agentName": "Agent 2",
+      "status": "waiting"
+    },
+    {
+      "agentName": "Agent 3",
+      "status": "waiting"
+    },
+    {
+      "agentName": "Agent 4",
+      "status": "waiting"
+    },
+    {
+      "agentName": "Agent 5",
+      "status": "waiting"
+    }
+  ]
+}
