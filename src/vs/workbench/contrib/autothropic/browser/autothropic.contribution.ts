@@ -202,12 +202,17 @@ CommandsRegistry.registerCommand('_autothropic.capture.grabSelected', async (acc
 	const previewService = accessor.get(IPreviewService);
 	// Get buffer thumbnails for the selected frames
 	const dataUrls = previewService.grabSelectedDataUrls(indices);
-	// Try to capture a full-resolution frame to replace the first selected thumbnail
-	const fullRes = await previewService.captureFullResFrame();
-	if (fullRes && dataUrls.length > 0) {
-		// Replace the most recent frame with the full-res capture
-		dataUrls[dataUrls.length - 1] = fullRes;
-	}
+	// Try to capture a full-resolution frame, but don't block if preview is hidden
+	// (e.g. clip editor covering it). Use a 2s timeout to avoid hanging.
+	try {
+		const fullRes = await Promise.race([
+			previewService.captureFullResFrame(),
+			new Promise<null>(resolve => setTimeout(() => resolve(null), 2000)),
+		]);
+		if (fullRes && dataUrls.length > 0) {
+			dataUrls[dataUrls.length - 1] = fullRes;
+		}
+	} catch { /* ignore capture failure */ }
 	return { filePaths: [], dataUrls };
 });
 

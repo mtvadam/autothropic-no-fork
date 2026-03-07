@@ -329,6 +329,42 @@ export class ClipEditor {
     .width-preset:hover { background: var(--vscode-list-hoverBackground, #232320); }
     .width-preset.active { background: #d97757; color: #f5f2eb; }
 
+    /* --- Mode Toggle --- */
+    .mode-toggle-bar {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 4px 16px;
+      border-bottom: 1px solid var(--vscode-panel-border, #2a2a26);
+      flex-shrink: 0;
+    }
+    .mode-toggle {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 10px;
+      border: 1px solid var(--vscode-panel-border, #2a2a26);
+      border-radius: 4px;
+      background: transparent;
+      color: var(--vscode-foreground, #a8a69e);
+      cursor: pointer;
+      font-family: inherit;
+      font-size: 11px;
+      transition: all 0.15s;
+    }
+    .mode-toggle:hover { background: var(--vscode-list-hoverBackground, #232320); }
+    .mode-toggle.edit-active {
+      background: #d97757;
+      color: #f5f2eb;
+      border-color: #d97757;
+    }
+    .mode-label { font-weight: 600; }
+    .mode-value { font-weight: 400; }
+    .mode-hint {
+      font-size: 10px;
+      color: var(--vscode-descriptionForeground, #7a7870);
+    }
+
     /* --- Main View --- */
     .main-view {
       flex: 1;
@@ -693,6 +729,14 @@ export class ClipEditor {
     </div>
   </div>
 
+  <div class="mode-toggle-bar">
+    <button class="mode-toggle" id="mode-toggle">
+      <span class="mode-label">Mode:</span>
+      <span class="mode-value" id="mode-value">Select</span>
+    </button>
+    <span class="mode-hint" id="mode-hint">Click frames to select them</span>
+  </div>
+
   <div class="main-view" id="main-view">
     <button class="nav-arrow left" id="nav-left"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg></button>
     <div class="main-frame" id="main-frame">
@@ -722,7 +766,7 @@ export class ClipEditor {
   <div class="action-bar">
     <button class="action-btn" id="btn-autoselect">Auto-select</button>
     <button class="action-btn" id="btn-clear">Clear</button>
-    <span class="hint">Arrows navigate / Space toggles / Click to annotate</span>
+    <span class="hint">Arrows navigate / Space toggles selection / Toggle mode to annotate</span>
     <span class="spacer"></span>
     ${agents.length > 0 ? `<select class="agent-select" id="agent-select">${agentOptionsHtml}</select>` : ''}
     <button class="send-btn" id="btn-send" disabled>Send 0 frames</button>
@@ -741,6 +785,8 @@ export class ClipEditor {
     const frameAnnotations = {};
 
     // Current drawing state
+    let editMode = false;
+    let lastDrawTool = 'pen';
     let currentTool = 'select';
     let currentColor = '#ff3b30';
     let currentWidth = 4;
@@ -981,9 +1027,31 @@ export class ClipEditor {
 
     function selectTool(tool) {
       currentTool = tool;
+      if (tool !== 'select') {
+        editMode = true;
+        lastDrawTool = tool;
+      } else {
+        editMode = false;
+      }
       document.querySelectorAll('#tools .tool-button').forEach(b => b.classList.toggle('active', b.dataset.tool === tool));
       mainFrame.style.cursor = tool === 'select' ? 'pointer' : tool === 'eraser' ? 'none' : 'crosshair';
       if (tool !== 'eraser') { eraserCursor.style.display = 'none'; mainFrame.classList.remove('eraser-active'); }
+      updateModeToggle();
+    }
+
+    function updateModeToggle() {
+      const btn = document.getElementById('mode-toggle');
+      const val = document.getElementById('mode-value');
+      const hint = document.getElementById('mode-hint');
+      if (editMode) {
+        btn.classList.add('edit-active');
+        val.textContent = 'Edit';
+        hint.textContent = 'Draw on frame to annotate';
+      } else {
+        btn.classList.remove('edit-active');
+        val.textContent = 'Select';
+        hint.textContent = 'Click frames to select them';
+      }
     }
 
     document.getElementById('colors').addEventListener('click', function(e) {
@@ -1006,6 +1074,15 @@ export class ClipEditor {
         document.querySelectorAll('.width-preset').forEach(b => b.classList.remove('active'));
         btn.classList.add('active');
       });
+    });
+
+    // Mode toggle
+    document.getElementById('mode-toggle').addEventListener('click', function() {
+      if (editMode) {
+        selectTool('select');
+      } else {
+        selectTool(lastDrawTool);
+      }
     });
 
     // Undo/Redo per frame
@@ -1035,6 +1112,7 @@ export class ClipEditor {
         document.getElementById('agent-select').value = defaultAgentId;
       }
       selectTool('select');
+      updateModeToggle();
     }
 
     function updateScrollFades(scrollEl, wrapEl) {

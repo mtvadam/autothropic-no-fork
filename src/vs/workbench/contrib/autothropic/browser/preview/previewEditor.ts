@@ -415,6 +415,7 @@ export class PreviewEditor extends EditorPane {
 				);
 				if (result?.dataUrl) {
 					console.log('[preview] screenshot via main-process guest capture');
+					this.showScreenshotToast(result.dataUrl, 'Screenshot captured');
 					await this.commandService.executeCommand('autothropic.preview.screenshot.withData', result.dataUrl);
 					return;
 				}
@@ -427,6 +428,7 @@ export class PreviewEditor extends EditorPane {
 					const size = image.getSize();
 					console.log(`[preview] screenshot renderer fallback: ${size.width}x${size.height}`);
 					const dataUrl = image.toDataURL();
+					this.showScreenshotToast(dataUrl, 'Screenshot captured');
 					await this.commandService.executeCommand('autothropic.preview.screenshot.withData', dataUrl);
 					return;
 				}
@@ -438,6 +440,53 @@ export class PreviewEditor extends EditorPane {
 			console.error('[preview] doScreenshot failed:', err);
 			await this.commandService.executeCommand('autothropic.preview.screenshot');
 		}
+	}
+
+	private showScreenshotToast(dataUrl: string, message: string): void {
+		if (!this.container) { return; }
+		const existing = this.container.querySelector('.ap-screenshot-toast');
+		if (existing) { existing.remove(); }
+
+		const toast = document.createElement('div');
+		toast.className = 'ap-screenshot-toast';
+		toast.style.cssText = `
+			position: absolute; bottom: 16px; right: 16px; z-index: 10000;
+			background: var(--vscode-editorWidget-background, #252526);
+			border: 1px solid var(--vscode-editorWidget-border, #454545);
+			border-radius: 8px; padding: 10px; display: flex; align-items: center; gap: 10px;
+			box-shadow: 0 4px 16px rgba(0,0,0,0.3); max-width: 320px;
+			animation: ap-toast-in 0.25s ease-out;
+			pointer-events: auto; cursor: pointer;
+		`;
+
+		const img = document.createElement('img');
+		img.src = dataUrl;
+		img.style.cssText = 'width: 80px; height: 50px; object-fit: cover; border-radius: 4px; border: 1px solid rgba(255,255,255,0.1);';
+		toast.appendChild(img);
+
+		const text = document.createElement('span');
+		text.textContent = message;
+		text.style.cssText = 'color: var(--vscode-editorWidget-foreground, #ccc); font-size: 12px; font-family: var(--vscode-font-family); line-height: 1.3;';
+		toast.appendChild(text);
+
+		// Add animation keyframes if not already added
+		if (!this.container.querySelector('#ap-toast-style')) {
+			const style = document.createElement('style');
+			style.id = 'ap-toast-style';
+			style.textContent = `
+				@keyframes ap-toast-in { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+				@keyframes ap-toast-out { from { opacity: 1; transform: translateY(0); } to { opacity: 0; transform: translateY(10px); } }
+			`;
+			this.container.appendChild(style);
+		}
+
+		toast.addEventListener('click', () => toast.remove());
+
+		this.container.appendChild(toast);
+		setTimeout(() => {
+			toast.style.animation = 'ap-toast-out 0.3s ease-in forwards';
+			setTimeout(() => toast.remove(), 300);
+		}, 3000);
 	}
 
 	private navigateTo(url: string): void {
