@@ -60,7 +60,14 @@ function npmInstall(dir, opts) {
 		run('sudo', ['chown', '-R', `${userinfo.uid}:${userinfo.gid}`, `${path.resolve(root, dir)}`], opts);
 	} else {
 		log(dir, 'Installing dependencies...');
-		run(npm, command.split(' '), opts);
+		if (process.platform === 'win32') {
+			// On Windows, install without scripts first, then patch native modules
+			run(npm, [...command.split(' '), '--ignore-scripts'], opts);
+			log(dir, 'Patching native modules for Windows...');
+			run('node', [path.join(root, 'build', 'npm', 'patch-native-win.js')], { cwd: root, stdio: 'inherit', shell: true, env: process.env });
+		} else {
+			run(npm, command.split(' '), opts);
+		}
 	}
 }
 

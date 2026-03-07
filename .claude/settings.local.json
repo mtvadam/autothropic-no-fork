@@ -1,0 +1,28 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(npm install:*)",
+      "Bash(powershell:*)",
+      "Bash(rm:*)",
+      "Bash(git pull:*)",
+      "Bash(npm config:*)",
+      "Bash(npm_config_node_gyp_force_python=1 npm_config_msbuild_args='/p:SpectreMitigation=false' npm install:*)",
+      "Bash(GYP_MSVS_VERSION=2022 npm rebuild:*)",
+      "Bash(npm pack:*)",
+      "Bash(cmd:*)",
+      "Bash(node-gyp rebuild:*)",
+      "Bash(npx node-gyp:*)",
+      "Bash(mkdir:*)",
+      "Bash(grep:*)",
+      "Bash(ls:*)",
+      "Bash(npm view:*)",
+      "Bash(npm ls:*)",
+      "Bash(node:*)",
+      "Bash(npx gulp:*)",
+      "Read(//c/Users/kings/Desktop/Projects/autothropic-ide/**)",
+      "Read(//c/Users/kings/Desktop/Projects/**)",
+      "Bash(npx tsc:*)",
+      "Bash(node_modules/.bin/tsc:*)"
+    ]
+  }
+}
